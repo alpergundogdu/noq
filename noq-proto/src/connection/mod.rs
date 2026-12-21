@@ -4384,7 +4384,10 @@ impl Connection {
                 // Note that we can't do any other migrations yet, for those we need to know
                 // whether this was a probing packet or not. See the end of
                 // Self::process_packet for that.
+                // A Retry is not authenticated yet. `process_decrypted_packet` checks it and
+                // moves the path only for the Retry it accepts.
                 if self.is_handshaking()
+                    && !matches!(packet.header, Header::Retry { .. })
                     && self
                         .path(path_id)
                         .map(|path_data| {
@@ -4668,7 +4671,18 @@ impl Connection {
                 }
 
                 trace!("retrying with CID {}", remote_cid);
+                let allow_server_migration = state.allow_server_migration;
                 let client_hello = state.client_hello.take().unwrap();
+                if allow_server_migration
+                    && !self
+                        .path_data(path_id)
+                        .network_path
+                        .is_probably_same_path(&network_path)
+                {
+                    trace!(%network_path, "server migrated to new remote on Retry");
+                    self.path_data_mut(path_id).network_path = network_path;
+                    self.qlog.emit_tuple_assigned(path_id, network_path, now);
+                }
                 self.retry_src_cid = Some(remote_cid);
                 self.remote_cids
                     .get_mut(&path_id)
