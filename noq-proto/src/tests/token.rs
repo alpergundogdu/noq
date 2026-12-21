@@ -1,17 +1,19 @@
 //! Tests specifically for tokens
 
 use alloc::{boxed::Box, sync::Arc};
+use core::net::{Ipv6Addr, SocketAddr};
 use std::sync::Mutex;
 
 use assert_matches::assert_matches;
 
 use crate::{
-    ConnectionError, Duration, Event, SystemTime, TimeSource, TokenStore, TransportErrorCode,
-    VarInt,
+    ConnectionError, Duration, Event, PathId, SystemTime, TimeSource, TokenStore, TransportConfig,
+    TransportErrorCode, VarInt,
 };
 
 use super::util::{
-    IncomingConnectionBehavior, Pair, client_config, server_config, subscribe, validate_incoming,
+    Inbound, IncomingConnectionBehavior, Pair, client_config, server_config, subscribe,
+    validate_incoming,
 };
 
 use bytes::Bytes;
@@ -134,6 +136,49 @@ fn use_token() {
     assert_eq!(pair.client.known_cids(), 0);
     assert_eq!(pair.server.known_connections(), 0);
     assert_eq!(pair.server.known_cids(), 0);
+}
+
+/// A second `Retry` from another address does not move the client's path.
+///
+/// A client that sends its first flight to several server addresses can get a `Retry` from each.
+/// It accepts the first and discards the rest, and each token is only valid for the address it
+/// came from. If a discarded `Retry` moved the path, the next Initial would carry the token to the
+/// wrong address and the server would close with `INVALID_TOKEN`.
+#[test]
+fn discarded_retry_does_not_move_path() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    pair.server.handle_incoming = Box::new(validate_incoming);
+    let mut transport = TransportConfig::default();
+    transport.server_handshake_migration(true);
+    let mut config = client_config();
+    config.transport_config(Arc::new(transport));
+
+    let client_ch = pair.begin_connect(config);
+    pair.drive_client();
+    pair.drive_server();
+    let (recv_time, retry) = pair.client.inbound.pop_first().expect("a Retry");
+    assert!(pair.client.inbound.is_empty());
+    // A copy of the Retry from a second server address stands in for that address's own Retry:
+    // the client discards both the same way.
+    let other = SocketAddr::new(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 2, 2).into(), 1);
+    for remote in [Pair::SERVER_ADDR, other] {
+        pair.client.inbound.push(
+            recv_time,
+            Inbound {
+                ecn: retry.ecn,
+                packet: retry.packet.clone(),
+                remote,
+                dst_ip: retry.dst_ip,
+            },
+        );
+    }
+
+    pair.drive();
+    let server_ch = pair.server.assert_accept();
+    pair.finish_connect(client_ch, server_ch);
+    let path = pair.client_conn_mut(client_ch).network_path(PathId::ZERO);
+    assert_eq!(path.unwrap().remote(), Pair::SERVER_ADDR);
 }
 
 #[test]
